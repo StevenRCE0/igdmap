@@ -304,26 +304,49 @@ func (a *app) resolveMappingIPs(mappings []config.Mapping, client *igd.Client) (
 func (a *app) connect() (*igd.Client, int) {
 	ctx, cancel := a.httpContext()
 	defer cancel()
-	httpClient := igd.NewHTTPClient(10 * time.Second)
 
-	gw, err := a.findGateway(ctx, httpClient)
+	gw, httpClient, err := a.findGateway(ctx)
 	if err != nil {
 		return nil, a.failGateway(err)
 	}
 	if a.opts.verbose {
 		fmt.Fprintf(a.stderr, "gateway: %s control=%s\n", gatewayLabel(gw), gw.ControlURL)
+		if gw.LocalIP != "" {
+			fmt.Fprintf(a.stderr, "HTTP local address %s\n", gw.LocalIP)
+		}
 	}
 	return igd.NewClient(gw, httpClient), ExitOK
 }
 
-func (a *app) findGateway(ctx context.Context, httpClient *http.Client) (*igd.Gateway, error) {
+func (a *app) boundHTTPClient(discoveredIP string) (*http.Client, string, error) {
+	localIP, err := netiface.TargetIPv4(a.opts.iface, discoveredIP)
+	if err != nil {
+		return nil, "", err
+	}
+	client, err := igd.NewBoundHTTPClient(10*time.Second, localIP)
+	if err != nil {
+		return nil, "", err
+	}
+	return client, localIP, nil
+}
+
+func (a *app) findGateway(ctx context.Context) (*igd.Gateway, *http.Client, error) {
 	if a.opts.location != "" {
-		return igd.FetchGateway(ctx, a.opts.location, httpClient)
+		httpClient, localIP, err := a.boundHTTPClient("")
+		if err != nil {
+			return nil, nil, err
+		}
+		gw, err := igd.FetchGateway(ctx, a.opts.location, httpClient)
+		if err != nil {
+			return nil, nil, err
+		}
+		gw.LocalIP = localIP
+		return gw, httpClient, nil
 	}
 
 	ifaces, err := netiface.Resolve(a.opts.iface)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if a.opts.verbose {
 		for _, iface := range ifaces {
@@ -349,11 +372,15 @@ func (a *app) findGateway(ctx context.Context, httpClient *http.Client) (*igd.Ga
 		Verbose:    verbose,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v. The router may have UPnP disabled, or this host may not be on the same LAN", igd.ErrNoGateway, err)
+		return nil, nil, fmt.Errorf("%w: %v. The router may have UPnP disabled, or this host may not be on the same LAN", igd.ErrNoGateway, err)
 	}
 
 	var lastErr error
 	for _, item := range found {
+		httpClient, localIP, bindErr := a.boundHTTPClient(item.LocalIP)
+		if bindErr != nil {
+			return nil, nil, bindErr
+		}
 		gw, fetchErr := igd.FetchGateway(ctx, item.Location, httpClient)
 		if fetchErr != nil {
 			lastErr = fetchErr
@@ -363,13 +390,13 @@ func (a *app) findGateway(ctx context.Context, httpClient *http.Client) (*igd.Ga
 			continue
 		}
 		gw.Interface = item.Interface
-		gw.LocalIP = item.LocalIP
-		return gw, nil
+		gw.LocalIP = localIP
+		return gw, httpClient, nil
 	}
 	if lastErr != nil {
-		return nil, fmt.Errorf("%w: SSDP replies were received but no usable IGD control URL was found: %v", igd.ErrNoGateway, lastErr)
+		return nil, nil, fmt.Errorf("%w: SSDP replies were received but no usable IGD control URL was found: %v", igd.ErrNoGateway, lastErr)
 	}
-	return nil, fmt.Errorf("%w: SSDP replies did not include a usable LOCATION", igd.ErrNoGateway)
+	return nil, nil, fmt.Errorf("%w: SSDP replies did not include a usable LOCATION", igd.ErrNoGateway)
 }
 
 func (a *app) failGateway(err error) int {
@@ -572,7 +599,7 @@ Commands:
 
 Flags:
   -c, --config PATH       Config file (default igdmap.toml)
-  -i, --interface NAME    Network interface name or IPv4 address for SSDP
+  -i, --interface NAME    Network interface name or IPv4 address for SSDP and router HTTP
       --location URL      Skip SSDP and use this device description URL
       --timeout DURATION  SSDP wait time (default 3s)
       --refresh DURATION  Service re-apply interval (default 60s)
@@ -581,6 +608,7 @@ Flags:
   -h, --help              Show this help
 
 When --interface is omitted, SSDP uses the default-route interface(s).
+HTTP requests to the router bind to the same target interface address.
 Mappings that omit ip use this machine's IPv4 address on that target interface.
 `)
 }

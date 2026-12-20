@@ -187,15 +187,21 @@ func (k *Keeper) connect(ctx context.Context) ([]config.Mapping, *igd.Client, er
 	if err != nil {
 		return nil, nil, err
 	}
-	httpClient := igd.NewHTTPClient(10 * time.Second)
 	var gw *igd.Gateway
+	var httpClient *http.Client
 	if k.Location != "" {
+		var localIP string
+		httpClient, localIP, err = k.boundHTTPClient("")
+		if err != nil {
+			return nil, nil, err
+		}
 		gw, err = igd.FetchGateway(ctx, k.Location, httpClient)
 		if err != nil {
 			return nil, nil, err
 		}
+		gw.LocalIP = localIP
 	} else {
-		gw, err = k.discover(ctx, httpClient)
+		gw, httpClient, err = k.discover(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -203,10 +209,22 @@ func (k *Keeper) connect(ctx context.Context) ([]config.Mapping, *igd.Client, er
 	return mappings, igd.NewClient(gw, httpClient), nil
 }
 
-func (k *Keeper) discover(ctx context.Context, httpClient *http.Client) (*igd.Gateway, error) {
+func (k *Keeper) boundHTTPClient(discoveredIP string) (*http.Client, string, error) {
+	localIP, err := netiface.TargetIPv4(k.Interface, discoveredIP)
+	if err != nil {
+		return nil, "", err
+	}
+	client, err := igd.NewBoundHTTPClient(10*time.Second, localIP)
+	if err != nil {
+		return nil, "", err
+	}
+	return client, localIP, nil
+}
+
+func (k *Keeper) discover(ctx context.Context) (*igd.Gateway, *http.Client, error) {
 	ifaces, err := netiface.Resolve(k.Interface)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	timeout := k.Timeout
 	if timeout <= 0 {
@@ -220,23 +238,27 @@ func (k *Keeper) discover(ctx context.Context, httpClient *http.Client) (*igd.Ga
 		SearchAddr: k.SearchAddr,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", igd.ErrNoGateway, err)
+		return nil, nil, fmt.Errorf("%w: %v", igd.ErrNoGateway, err)
 	}
 	var lastErr error
 	for _, item := range found {
+		httpClient, localIP, bindErr := k.boundHTTPClient(item.LocalIP)
+		if bindErr != nil {
+			return nil, nil, bindErr
+		}
 		gw, fetchErr := igd.FetchGateway(ctx, item.Location, httpClient)
 		if fetchErr != nil {
 			lastErr = fetchErr
 			continue
 		}
 		gw.Interface = item.Interface
-		gw.LocalIP = item.LocalIP
-		return gw, nil
+		gw.LocalIP = localIP
+		return gw, httpClient, nil
 	}
 	if lastErr != nil {
-		return nil, lastErr
+		return nil, nil, lastErr
 	}
-	return nil, igd.ErrNoGateway
+	return nil, nil, igd.ErrNoGateway
 }
 
 func (k *Keeper) networkFingerprint() string {

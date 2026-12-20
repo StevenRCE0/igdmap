@@ -27,16 +27,48 @@ type Client struct {
 // NewHTTPClient returns an HTTP client suitable for LAN IGD devices.
 // HTTPS locations on private addresses skip certificate verification because
 // consumer routers commonly present self-signed certificates.
+// Environment proxies are not used: router requests stay on the local LAN.
 func NewHTTPClient(timeout time.Duration) *http.Client {
+	client, _ := newHTTPClient(timeout, nil)
+	return client
+}
+
+// NewBoundHTTPClient returns an HTTP client whose connections originate from localIP.
+// Binding is checked immediately so a missing address fails instead of falling
+// back to another interface.
+func NewBoundHTTPClient(timeout time.Duration, localIP string) (*http.Client, error) {
+	parsed := net.ParseIP(strings.TrimSpace(localIP))
+	if parsed == nil || parsed.To4() == nil {
+		return nil, fmt.Errorf("could not bind HTTP connection to local address %q: not a valid IPv4 address", localIP)
+	}
+	return newHTTPClient(timeout, parsed.To4())
+}
+
+func newHTTPClient(timeout time.Duration, localIP net.IP) (*http.Client, error) {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
+	dialer := &net.Dialer{
+		Timeout:   timeout,
+		KeepAlive: 30 * time.Second,
+	}
+	if localIP != nil {
+		dialer.LocalAddr = &net.TCPAddr{IP: localIP, Port: 0}
+		ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: localIP, Port: 0})
+		if err != nil {
+			return nil, fmt.Errorf("could not bind HTTP connection to local address %s: %w", localIP, err)
+		}
+		_ = ln.Close()
+	}
 	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   timeout,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, addr)
+			if err != nil && localIP != nil && isLocalBindError(err) {
+				return nil, fmt.Errorf("could not bind HTTP connection to local address %s: %w", localIP, err)
+			}
+			return conn, err
+		},
 		TLSHandshakeTimeout: timeout,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true, // LAN IGD devices; see comment above
@@ -51,7 +83,14 @@ func NewHTTPClient(timeout time.Duration) *http.Client {
 			}
 			return nil
 		},
-	}
+	}, nil
+}
+
+func isLocalBindError(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "bind") ||
+		strings.Contains(msg, "cannot assign requested address") ||
+		strings.Contains(msg, "can't assign requested address")
 }
 
 // FetchGateway downloads and parses the device description at location.

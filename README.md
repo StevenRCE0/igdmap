@@ -7,7 +7,7 @@ It discovers the gateway with SSDP, then reads, adds, and deletes mappings throu
 ## Features
 
 - SSDP discovery of IGD / WANIPConnection / WANPPPConnection devices
-- Optional network interface selection by name or IPv4 address
+- Optional network interface selection by name or IPv4 address for SSDP and router HTTP
 - TOML configuration of internal IPs, ports, ranges, protocol, external port, description, and lease
 - Optional mapping `ip`: omitted entries use this machine's IPv4 address on the target interface
 - Subcommands to apply, remove, list, show the external IP, and inspect the gateway
@@ -145,7 +145,7 @@ A copy of this example is in `igdmap.example.toml`.
 # Discover the gateway on the default-route interface(s)
 igdmap discover
 
-# Bind SSDP to a specific interface name or local IPv4 address
+# Bind SSDP and router HTTP to a specific interface name or local IPv4 address
 igdmap discover --interface eth0
 igdmap discover -i 192.168.1.42
 
@@ -177,7 +177,7 @@ Global flags:
 
 ```
 -c, --config PATH       Config file (default igdmap.toml)
--i, --interface NAME    Network interface name or IPv4 address for SSDP
+-i, --interface NAME    Network interface name or IPv4 address for SSDP and router HTTP
     --location URL      Skip SSDP and use this device description URL
     --timeout DURATION  SSDP wait time (default 3s)
 -n, --dry-run           Show apply/remove actions without changing the router
@@ -186,6 +186,8 @@ Global flags:
 ```
 
 When `--interface` is omitted, SSDP is sent on the default-route interface(s). If no default route can be determined, `igdmap` falls back to the interface used for outbound IPv4 traffic.
+
+HTTP requests to the router, including the device-description fetch and SOAP calls, originate from the IPv4 address of the target interface: `--interface` when set, otherwise the interface that answered SSDP discovery, otherwise the default-route interface. `--location` uses the same rule, so an explicit `--interface` still binds those requests. These LAN requests do not use `HTTP_PROXY` or `HTTPS_PROXY`. If the chosen local address cannot be bound, `igdmap` reports an error instead of sending the request from another interface.
 
 Mappings that omit `ip` use the IPv4 address of `--interface` when that flag is set. Otherwise they use the address of the interface that discovered the gateway, or the default-route interface when `--location` skips SSDP.
 

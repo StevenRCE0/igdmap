@@ -2,6 +2,7 @@ package igd_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -129,6 +130,60 @@ func TestReplacePortMappingUpdatesInternalClient(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].InternalClient != "192.168.1.11" {
 		t.Fatalf("replaced mapping %+v", entries)
+	}
+}
+
+func TestBoundHTTPClientUsesLocalAddress(t *testing.T) {
+	srv := mockigd.Start()
+	defer srv.Close()
+
+	httpClient, err := igd.NewBoundHTTPClient(5*time.Second, "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := igd.FetchGateway(ctx, srv.Location(), httpClient); err != nil {
+		t.Fatal(err)
+	}
+	sources := srv.Sources()
+	if len(sources) == 0 {
+		t.Fatal("mock IGD recorded no HTTP connections")
+	}
+	for _, src := range sources {
+		if src != "127.0.0.1" {
+			t.Fatalf("source %q, want 127.0.0.1", src)
+		}
+	}
+}
+
+func TestBoundHTTPClientRejectsUnavailableAddress(t *testing.T) {
+	_, err := igd.NewBoundHTTPClient(time.Second, "203.0.113.1")
+	if err == nil {
+		t.Fatal("expected bind error")
+	}
+	if !strings.Contains(err.Error(), "could not bind HTTP connection to local address") {
+		t.Fatalf("error %v", err)
+	}
+}
+
+func TestBoundHTTPClientIgnoresEnvironmentProxy(t *testing.T) {
+	srv := mockigd.Start()
+	defer srv.Close()
+
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("http_proxy", "http://127.0.0.1:1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	t.Setenv("https_proxy", "http://127.0.0.1:1")
+
+	httpClient, err := igd.NewBoundHTTPClient(5*time.Second, "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := igd.FetchGateway(ctx, srv.Location(), httpClient); err != nil {
+		t.Fatalf("LAN request used environment proxy: %v", err)
 	}
 }
 
