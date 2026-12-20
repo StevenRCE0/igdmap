@@ -84,6 +84,12 @@ func discoverOnInterface(ctx context.Context, iface netiface.Interface, opts Opt
 	}
 	defer conn.Close()
 
+	pin, err := netiface.PinUDP(conn, iface)
+	if err != nil {
+		return nil, fmt.Errorf("pin SSDP socket to %s (%s): %w", iface.Name, iface.IP, err)
+	}
+	iface = pin.Interface
+
 	dst, err := net.ResolveUDPAddr("udp4", opts.SearchAddr)
 	if err != nil {
 		return nil, fmt.Errorf("resolve SSDP address %s: %w", opts.SearchAddr, err)
@@ -91,6 +97,10 @@ func discoverOnInterface(ctx context.Context, iface netiface.Interface, opts Opt
 
 	if opts.Verbose != nil {
 		fmt.Fprintf(opts.Verbose, "ssdp: searching on %s (%s) via %s\n", iface.Name, iface.IP, opts.SearchAddr)
+		fmt.Fprintf(opts.Verbose, "ssdp: pinned to interface %s index %d\n", iface.Name, iface.Index)
+		if pin.Warning != "" {
+			fmt.Fprintf(opts.Verbose, "ssdp: %s\n", pin.Warning)
+		}
 	}
 
 	for _, st := range SearchTargets {

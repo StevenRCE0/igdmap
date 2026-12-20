@@ -76,6 +76,61 @@ func TargetIPv4(ifaceSpec, discoveredIP string) (string, error) {
 	return ip, nil
 }
 
+// TargetInterface chooses the interface used for SSDP, HTTP pinning, and omitted mapping IPs.
+// An explicit interface spec wins. Otherwise the interface that owns discoveredIP
+// is used. Otherwise the default-route interface is used.
+func TargetInterface(ifaceSpec, discoveredIP string) (Interface, error) {
+	ifaceSpec = strings.TrimSpace(ifaceSpec)
+	if ifaceSpec != "" {
+		ifaces, err := Resolve(ifaceSpec)
+		if err != nil {
+			return Interface{}, fmt.Errorf("could not determine local IPv4 address on the target interface: %w", err)
+		}
+		if len(ifaces) == 0 {
+			return Interface{}, fmt.Errorf("could not determine local IPv4 address on the target interface")
+		}
+		return ifaces[0], nil
+	}
+	discoveredIP = strings.TrimSpace(discoveredIP)
+	if discoveredIP != "" {
+		parsed := net.ParseIP(discoveredIP)
+		if parsed == nil || parsed.To4() == nil {
+			return Interface{}, fmt.Errorf("could not determine local IPv4 address on the target interface: discovered address %q is not IPv4", discoveredIP)
+		}
+		iface, err := byIP(parsed)
+		if err != nil {
+			return Interface{}, fmt.Errorf("could not determine local IPv4 address on the target interface: %w", err)
+		}
+		return iface, nil
+	}
+	ifaces, err := DefaultInterfaces()
+	if err != nil {
+		return Interface{}, fmt.Errorf("could not determine local IPv4 address on the target interface: %w", err)
+	}
+	chosen := pickDefaultInterface(ifaces)
+	if chosen.IP == nil || chosen.IP.To4() == nil {
+		return Interface{}, fmt.Errorf("could not determine local IPv4 address on the target interface")
+	}
+	return chosen, nil
+}
+
+func pickDefaultInterface(ifaces []Interface) Interface {
+	if len(ifaces) == 0 {
+		return Interface{}
+	}
+	chosen := ifaces[0]
+	if len(ifaces) > 1 {
+		if outbound, outErr := outboundIPv4(); outErr == nil {
+			for _, iface := range ifaces {
+				if iface.IP.Equal(outbound) {
+					return iface
+				}
+			}
+		}
+	}
+	return chosen
+}
+
 // Resolve returns interfaces matching spec. An empty spec selects default-route
 // interfaces. spec may be an interface name or an IPv4 address.
 func Resolve(spec string) ([]Interface, error) {
@@ -98,8 +153,10 @@ func Resolve(spec string) ([]Interface, error) {
 }
 
 // DefaultInterfaces returns up, non-loopback IPv4 interfaces that own a default route.
-// If no default route can be determined, it falls back to the interface used to
-// reach the public internet, then to every eligible IPv4 interface.
+// If every default-route interface is a tunnel, physical LAN interfaces are
+// preferred so UPnP discovery still reaches the local gateway. If no default
+// route can be determined, it falls back to the interface used to reach the
+// public internet, then to every eligible IPv4 interface.
 func DefaultInterfaces() ([]Interface, error) {
 	names, _ := defaultRouteNames()
 	var out []Interface
@@ -125,24 +182,73 @@ func DefaultInterfaces() ([]Interface, error) {
 		seen[key] = true
 		out = append(out, iface)
 	}
-	if len(out) > 0 {
-		return out, nil
-	}
-
-	if ip, err := outboundIPv4(); err == nil {
-		if iface, err := byIP(ip); err == nil {
-			return []Interface{iface}, nil
-		}
-	}
-
 	all, err := eligibleInterfaces()
 	if err != nil {
 		return nil, err
 	}
+
+	if len(out) > 0 {
+		return selectDefaultInterfaces(out, all), nil
+	}
+
+	if ip, err := outboundIPv4(); err == nil {
+		if iface, err := byIP(ip); err == nil {
+			return selectDefaultInterfaces([]Interface{iface}, all), nil
+		}
+	}
+
 	if len(all) == 0 {
 		return nil, fmt.Errorf("no usable IPv4 network interface found")
 	}
-	return all, nil
+	return selectDefaultInterfaces(all, all), nil
+}
+
+// selectDefaultInterfaces keeps the current default-route interfaces unless
+// every one of them is a tunnel. In that case it prefers physical LAN
+// interfaces, because a VPN or Surge TUN often owns the default and multicast
+// routes while the IGD sits on the LAN. Explicit --interface selection is
+// unchanged.
+func selectDefaultInterfaces(defaults, eligible []Interface) []Interface {
+	if len(defaults) == 0 || !allTunnels(defaults) {
+		return defaults
+	}
+	var lan []Interface
+	for _, iface := range eligible {
+		if IsTunnel(iface) {
+			continue
+		}
+		lan = append(lan, iface)
+	}
+	if len(lan) == 0 {
+		return defaults
+	}
+	return lan
+}
+
+func allTunnels(ifaces []Interface) bool {
+	if len(ifaces) == 0 {
+		return false
+	}
+	for _, iface := range ifaces {
+		if !IsTunnel(iface) {
+			return false
+		}
+	}
+	return true
+}
+
+// IsTunnel reports whether iface looks like a VPN, TUN, or other point-to-point link.
+func IsTunnel(iface Interface) bool {
+	if iface.Flags&net.FlagPointToPoint != 0 {
+		return true
+	}
+	name := strings.ToLower(iface.Name)
+	for _, prefix := range []string{"utun", "tun", "tap", "wg", "ppp", "ipsec", "gif", "stf"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func byName(name string) (Interface, error) {

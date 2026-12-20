@@ -8,6 +8,7 @@ import (
 
 	"igdmap/internal/igd"
 	"igdmap/internal/mockigd"
+	"igdmap/internal/netiface"
 )
 
 func TestClientAgainstMockIGD(t *testing.T) {
@@ -130,6 +131,34 @@ func TestReplacePortMappingUpdatesInternalClient(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].InternalClient != "192.168.1.11" {
 		t.Fatalf("replaced mapping %+v", entries)
+	}
+}
+
+func TestPinnedHTTPClientUsesLoopbackInterface(t *testing.T) {
+	srv := mockigd.Start()
+	defer srv.Close()
+
+	iface, err := netiface.Resolve("127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpClient, _, err := igd.NewPinnedHTTPClient(5*time.Second, "127.0.0.1", iface[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := igd.FetchGateway(ctx, srv.Location(), httpClient); err != nil {
+		t.Fatal(err)
+	}
+	sources := srv.Sources()
+	if len(sources) == 0 {
+		t.Fatal("mock IGD recorded no HTTP connections")
+	}
+	for _, src := range sources {
+		if src != "127.0.0.1" {
+			t.Fatalf("source %q, want 127.0.0.1", src)
+		}
 	}
 }
 

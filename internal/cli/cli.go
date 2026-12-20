@@ -311,21 +311,28 @@ func (a *app) connect() (*igd.Client, int) {
 	}
 	if a.opts.verbose {
 		fmt.Fprintf(a.stderr, "gateway: %s control=%s\n", gatewayLabel(gw), gw.ControlURL)
-		if gw.LocalIP != "" {
-			fmt.Fprintf(a.stderr, "HTTP local address %s\n", gw.LocalIP)
+		if gw.Interface != "" || gw.LocalIP != "" {
+			fmt.Fprintf(a.stderr, "HTTP pinned to interface %s (%s)\n", emptyDash(gw.Interface), emptyDash(gw.LocalIP))
 		}
 	}
 	return igd.NewClient(gw, httpClient), ExitOK
 }
 
 func (a *app) boundHTTPClient(discoveredIP string) (*http.Client, string, error) {
-	localIP, err := netiface.TargetIPv4(a.opts.iface, discoveredIP)
+	iface, err := netiface.TargetInterface(a.opts.iface, discoveredIP)
 	if err != nil {
 		return nil, "", err
 	}
-	client, err := igd.NewBoundHTTPClient(10*time.Second, localIP)
+	localIP := iface.IP.To4().String()
+	client, warning, err := igd.NewPinnedHTTPClient(10*time.Second, localIP, iface)
 	if err != nil {
 		return nil, "", err
+	}
+	if a.opts.verbose {
+		fmt.Fprintf(a.stderr, "HTTP pinned to interface %s index %d (%s)\n", iface.Name, iface.Index, localIP)
+		if warning != "" {
+			fmt.Fprintf(a.stderr, "HTTP: %s\n", warning)
+		}
 	}
 	return client, localIP, nil
 }
@@ -341,6 +348,9 @@ func (a *app) findGateway(ctx context.Context) (*igd.Gateway, *http.Client, erro
 			return nil, nil, err
 		}
 		gw.LocalIP = localIP
+		if iface, ifaceErr := netiface.TargetInterface(a.opts.iface, localIP); ifaceErr == nil {
+			gw.Interface = iface.Name
+		}
 		return gw, httpClient, nil
 	}
 
@@ -608,6 +618,8 @@ Flags:
   -h, --help              Show this help
 
 When --interface is omitted, SSDP uses the default-route interface(s).
+If that default route is a tunnel such as utun, physical LAN interfaces are used instead.
+SSDP and HTTP sockets are pinned to the selected interface device.
 HTTP requests to the router bind to the same target interface address.
 Mappings that omit ip use this machine's IPv4 address on that target interface.
 `)

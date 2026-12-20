@@ -200,6 +200,9 @@ func (k *Keeper) connect(ctx context.Context) ([]config.Mapping, *igd.Client, er
 			return nil, nil, err
 		}
 		gw.LocalIP = localIP
+		if iface, ifaceErr := netiface.TargetInterface(k.Interface, localIP); ifaceErr == nil {
+			gw.Interface = iface.Name
+		}
 	} else {
 		gw, httpClient, err = k.discover(ctx)
 		if err != nil {
@@ -210,13 +213,18 @@ func (k *Keeper) connect(ctx context.Context) ([]config.Mapping, *igd.Client, er
 }
 
 func (k *Keeper) boundHTTPClient(discoveredIP string) (*http.Client, string, error) {
-	localIP, err := netiface.TargetIPv4(k.Interface, discoveredIP)
+	iface, err := netiface.TargetInterface(k.Interface, discoveredIP)
 	if err != nil {
 		return nil, "", err
 	}
-	client, err := igd.NewBoundHTTPClient(10*time.Second, localIP)
+	localIP := iface.IP.To4().String()
+	client, warning, err := igd.NewPinnedHTTPClient(10*time.Second, localIP, iface)
 	if err != nil {
 		return nil, "", err
+	}
+	k.logf("HTTP pinned to interface %s index %d (%s)", iface.Name, iface.Index, localIP)
+	if warning != "" {
+		k.logf("%s", warning)
 	}
 	return client, localIP, nil
 }

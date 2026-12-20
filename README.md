@@ -185,9 +185,11 @@ Global flags:
 -h, --help              Show help
 ```
 
-When `--interface` is omitted, SSDP is sent on the default-route interface(s). If no default route can be determined, `igdmap` falls back to the interface used for outbound IPv4 traffic.
+When `--interface` is omitted, SSDP is sent on the default-route interface(s). If every default-route interface is a tunnel or point-to-point link such as `utun`, `igdmap` uses the physical LAN interfaces instead, because the UPnP gateway is on the LAN even when a VPN owns the default and multicast routes. If no default route can be determined, `igdmap` falls back to the interface used for outbound IPv4 traffic. An explicit `--interface` is always used as given.
 
-HTTP requests to the router, including the device-description fetch and SOAP calls, originate from the IPv4 address of the target interface: `--interface` when set, otherwise the interface that answered SSDP discovery, otherwise the default-route interface. `--location` uses the same rule, so an explicit `--interface` still binds those requests. These LAN requests do not use `HTTP_PROXY` or `HTTPS_PROXY`. If the chosen local address cannot be bound, `igdmap` reports an error instead of sending the request from another interface.
+SSDP M-SEARCH and HTTP requests to the router are pinned to the selected interface device, not only to its IPv4 address. On macOS this uses `IP_BOUND_IF` and `IP_MULTICAST_IF`. On Linux it uses `IP_MULTICAST_IF` and `SO_BINDTODEVICE`, with `IP_UNICAST_IF` when device binding is not permitted. On Windows it uses `IP_UNICAST_IF` and `IP_MULTICAST_IF`. If pinning fails, `igdmap` reports an error. On Linux, if device binding is skipped because of missing privileges, `-v` prints a warning.
+
+HTTP requests to the router, including the device-description fetch and SOAP calls, originate from the IPv4 address of the target interface: `--interface` when set, otherwise the interface that answered SSDP discovery, otherwise the default-route interface. `--location` uses the same rule, so an explicit `--interface` still binds those requests. These LAN requests do not use `HTTP_PROXY` or `HTTPS_PROXY`. If the chosen local address cannot be bound, `igdmap` reports an error instead of sending the request from another interface. With `-v`, discovery and HTTP output include the interface name and index they are pinned to.
 
 Mappings that omit `ip` use the IPv4 address of `--interface` when that flag is set. Otherwise they use the address of the interface that discovered the gateway, or the default-route interface when `--location` skips SSDP.
 

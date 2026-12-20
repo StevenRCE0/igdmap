@@ -1,8 +1,10 @@
 package ssdp_test
 
 import (
+	"bytes"
 	"context"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,6 +26,7 @@ func TestDiscoverAgainstMockResponder(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
+	var verbose bytes.Buffer
 	found, err := ssdp.Discover(ctx, ssdp.Options{
 		Interfaces: []netiface.Interface{{
 			Name: "lo",
@@ -31,6 +34,7 @@ func TestDiscoverAgainstMockResponder(t *testing.T) {
 		}},
 		Timeout:    800 * time.Millisecond,
 		SearchAddr: responder.Addr(),
+		Verbose:    &verbose,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -40,6 +44,9 @@ func TestDiscoverAgainstMockResponder(t *testing.T) {
 	}
 	if found[0].Location != igd.Location() {
 		t.Fatalf("location %q want %q", found[0].Location, igd.Location())
+	}
+	if !strings.Contains(verbose.String(), "ssdp: pinned to interface") {
+		t.Fatalf("verbose output missing pin line: %s", verbose.String())
 	}
 }
 

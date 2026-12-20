@@ -2,6 +2,7 @@ package netiface
 
 import (
 	"bufio"
+	"net"
 	"strings"
 	"testing"
 )
@@ -109,5 +110,44 @@ func TestDefaultInterfaces(t *testing.T) {
 	}
 	if len(ifaces) == 0 {
 		t.Fatal("expected at least one interface")
+	}
+}
+
+func TestIsTunnel(t *testing.T) {
+	cases := []struct {
+		iface Interface
+		want  bool
+	}{
+		{Interface{Name: "bridge1", Flags: net.FlagUp | net.FlagBroadcast}, false},
+		{Interface{Name: "en0", Flags: net.FlagUp | net.FlagBroadcast}, false},
+		{Interface{Name: "wlan0", Flags: net.FlagUp | net.FlagBroadcast}, false},
+		{Interface{Name: "utun7", Flags: net.FlagUp | net.FlagPointToPoint}, true},
+		{Interface{Name: "tun0", Flags: net.FlagUp}, true},
+		{Interface{Name: "wg0", Flags: net.FlagUp}, true},
+		{Interface{Name: "ppp0", Flags: net.FlagUp | net.FlagPointToPoint}, true},
+	}
+	for _, tc := range cases {
+		if got := IsTunnel(tc.iface); got != tc.want {
+			t.Fatalf("%s tunnel=%v want %v", tc.iface.Name, got, tc.want)
+		}
+	}
+}
+
+func TestSelectDefaultInterfacesPrefersLANWhenDefaultIsTunnel(t *testing.T) {
+	tunnel := Interface{Name: "utun7", IP: net.IPv4(198, 18, 0, 1), Flags: net.FlagUp | net.FlagPointToPoint}
+	lan := Interface{Name: "bridge1", IP: net.IPv4(192, 168, 18, 128), Flags: net.FlagUp | net.FlagBroadcast}
+	got := selectDefaultInterfaces([]Interface{tunnel}, []Interface{tunnel, lan})
+	if len(got) != 1 || got[0].Name != "bridge1" {
+		t.Fatalf("got %+v", got)
+	}
+
+	kept := selectDefaultInterfaces([]Interface{lan}, []Interface{tunnel, lan})
+	if len(kept) != 1 || kept[0].Name != "bridge1" {
+		t.Fatalf("physical default should stay selected, got %+v", kept)
+	}
+
+	onlyTunnel := selectDefaultInterfaces([]Interface{tunnel}, []Interface{tunnel})
+	if len(onlyTunnel) != 1 || onlyTunnel[0].Name != "utun7" {
+		t.Fatalf("tunnel-only host should keep the tunnel, got %+v", onlyTunnel)
 	}
 }

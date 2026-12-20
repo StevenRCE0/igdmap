@@ -12,7 +12,10 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+
+	"igdmap/internal/netiface"
 )
 
 const maxListEntries = 4096
@@ -29,7 +32,7 @@ type Client struct {
 // consumer routers commonly present self-signed certificates.
 // Environment proxies are not used: router requests stay on the local LAN.
 func NewHTTPClient(timeout time.Duration) *http.Client {
-	client, _ := newHTTPClient(timeout, nil)
+	client, _ := newHTTPClient(timeout, nil, netiface.Interface{})
 	return client
 }
 
@@ -37,14 +40,34 @@ func NewHTTPClient(timeout time.Duration) *http.Client {
 // Binding is checked immediately so a missing address fails instead of falling
 // back to another interface.
 func NewBoundHTTPClient(timeout time.Duration, localIP string) (*http.Client, error) {
-	parsed := net.ParseIP(strings.TrimSpace(localIP))
-	if parsed == nil || parsed.To4() == nil {
-		return nil, fmt.Errorf("could not bind HTTP connection to local address %q: not a valid IPv4 address", localIP)
-	}
-	return newHTTPClient(timeout, parsed.To4())
+	client, _, err := NewPinnedHTTPClient(timeout, localIP, netiface.Interface{})
+	return client, err
 }
 
-func newHTTPClient(timeout time.Duration, localIP net.IP) (*http.Client, error) {
+// NewPinnedHTTPClient binds HTTP connections to localIP and pins them to iface
+// when an interface is provided. The returned warning is non-empty when a
+// best-effort device bind could not be applied.
+func NewPinnedHTTPClient(timeout time.Duration, localIP string, iface netiface.Interface) (*http.Client, string, error) {
+	parsed := net.ParseIP(strings.TrimSpace(localIP))
+	if parsed == nil || parsed.To4() == nil {
+		return nil, "", fmt.Errorf("could not bind HTTP connection to local address %q: not a valid IPv4 address", localIP)
+	}
+	client, err := newHTTPClient(timeout, parsed.To4(), iface)
+	if err != nil {
+		return nil, "", err
+	}
+	warning := ""
+	if iface.Name != "" || iface.Index > 0 || iface.IP != nil {
+		pin, pinErr := netiface.ProbePin(iface)
+		if pinErr != nil {
+			return nil, "", pinErr
+		}
+		warning = pin.Warning
+	}
+	return client, warning, nil
+}
+
+func newHTTPClient(timeout time.Duration, localIP net.IP, iface netiface.Interface) (*http.Client, error) {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
@@ -52,6 +75,7 @@ func newHTTPClient(timeout time.Duration, localIP net.IP) (*http.Client, error) 
 		Timeout:   timeout,
 		KeepAlive: 30 * time.Second,
 	}
+	pinIface := iface.Name != "" || iface.Index > 0
 	if localIP != nil {
 		dialer.LocalAddr = &net.TCPAddr{IP: localIP, Port: 0}
 		ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: localIP, Port: 0})
@@ -59,6 +83,12 @@ func newHTTPClient(timeout time.Duration, localIP net.IP) (*http.Client, error) 
 			return nil, fmt.Errorf("could not bind HTTP connection to local address %s: %w", localIP, err)
 		}
 		_ = ln.Close()
+	}
+	if pinIface {
+		dialer.Control = func(network, address string, c syscall.RawConn) error {
+			_, err := netiface.PinTCP(c, iface)
+			return err
+		}
 	}
 	transport := &http.Transport{
 		Proxy: nil,
