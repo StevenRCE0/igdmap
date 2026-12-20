@@ -22,6 +22,7 @@ const (
 
 // File is the on-disk TOML document.
 type File struct {
+	IP          string       `toml:"ip"`
 	Protocol    string       `toml:"protocol"`
 	Description string       `toml:"description"`
 	Lease       *int64       `toml:"lease"`
@@ -47,6 +48,9 @@ type Mapping struct {
 	Protocol     string
 	Description  string
 	Lease        int
+	// AutoIP is true when ip was omitted and no file-level default was set.
+	// Callers fill InternalIP from the local interface before talking to the gateway.
+	AutoIP bool
 }
 
 // Load reads path and returns expanded, validated mappings.
@@ -96,9 +100,18 @@ func Expand(file File) ([]Mapping, error) {
 
 	fileDescription := strings.TrimSpace(file.Description)
 
+	fileIP := strings.TrimSpace(file.IP)
+	if fileIP != "" {
+		normalized, err := normalizeIPv4(fileIP)
+		if err != nil {
+			return nil, fmt.Errorf("file ip: %w", err)
+		}
+		fileIP = normalized
+	}
+
 	var out []Mapping
 	for i, raw := range file.Mapping {
-		expanded, err := expandOne(i+1, raw, fileProtocol, fileDescription, fileLease)
+		expanded, err := expandOne(i+1, raw, fileIP, fileProtocol, fileDescription, fileLease)
 		if err != nil {
 			return nil, err
 		}
@@ -107,18 +120,21 @@ func Expand(file File) ([]Mapping, error) {
 	return out, nil
 }
 
-func expandOne(index int, raw RawMapping, fileProtocol, fileDescription string, fileLease int64) ([]Mapping, error) {
+func expandOne(index int, raw RawMapping, fileIP, fileProtocol, fileDescription string, fileLease int64) ([]Mapping, error) {
 	prefix := fmt.Sprintf("mapping %d", index)
 
 	ip := strings.TrimSpace(raw.IP)
 	if ip == "" {
-		return nil, fmt.Errorf("%s: ip is required", prefix)
+		ip = fileIP
 	}
-	parsedIP := net.ParseIP(ip)
-	if parsedIP == nil || parsedIP.To4() == nil {
-		return nil, fmt.Errorf("%s: ip %q is not a valid IPv4 address", prefix, raw.IP)
+	autoIP := ip == ""
+	if !autoIP {
+		normalized, err := normalizeIPv4(ip)
+		if err != nil {
+			return nil, fmt.Errorf("%s: ip %q is not a valid IPv4 address", prefix, raw.IP)
+		}
+		ip = normalized
 	}
-	ip = parsedIP.To4().String()
 
 	start, end, err := parsePorts(raw)
 	if err != nil {
@@ -181,6 +197,7 @@ func expandOne(index int, raw RawMapping, fileProtocol, fileDescription string, 
 			Protocol:     protocol,
 			Description:  desc,
 			Lease:        int(lease),
+			AutoIP:       autoIP,
 		})
 	}
 	return out, nil
@@ -267,6 +284,43 @@ func validateLease(n int64) error {
 		return fmt.Errorf("%d exceeds 4294967295 seconds", n)
 	}
 	return nil
+}
+
+func normalizeIPv4(ip string) (string, error) {
+	parsedIP := net.ParseIP(strings.TrimSpace(ip))
+	if parsedIP == nil || parsedIP.To4() == nil {
+		return "", fmt.Errorf("%q is not a valid IPv4 address", ip)
+	}
+	return parsedIP.To4().String(), nil
+}
+
+// NeedsLocalIP reports whether any mapping omitted ip and needs the local address.
+func NeedsLocalIP(mappings []Mapping) bool {
+	for _, m := range mappings {
+		if m.AutoIP {
+			return true
+		}
+	}
+	return false
+}
+
+// ApplyLocalIP fills omitted mapping IPs with localIP. Explicit addresses are left unchanged.
+func ApplyLocalIP(mappings []Mapping, localIP string) ([]Mapping, error) {
+	out := make([]Mapping, len(mappings))
+	copy(out, mappings)
+	if !NeedsLocalIP(out) {
+		return out, nil
+	}
+	normalized, err := normalizeIPv4(localIP)
+	if err != nil {
+		return nil, fmt.Errorf("could not determine local IPv4 address on the target interface")
+	}
+	for i := range out {
+		if out[i].AutoIP {
+			out[i].InternalIP = normalized
+		}
+	}
+	return out, nil
 }
 
 func normalizeProtocol(p string) (string, error) {

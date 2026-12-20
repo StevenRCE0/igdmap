@@ -7,8 +7,9 @@ It discovers the gateway with SSDP, then reads, adds, and deletes mappings throu
 ## Features
 
 - SSDP discovery of IGD / WANIPConnection / WANPPPConnection devices
-- Optional network interface selection by name or IPv4 address
+- Optional network interface selection by name or IPv4 address for SSDP and router HTTP
 - TOML configuration of internal IPs, ports, ranges, protocol, external port, description, and lease
+- Optional mapping `ip`: omitted entries use this machine's IPv4 address on the target interface
 - Subcommands to apply, remove, list, show the external IP, and inspect the gateway
 - Dry-run mode for apply and remove
 - Background service install for systemd, launchd, and Windows Service
@@ -91,7 +92,7 @@ Format: TOML. Optional top-level defaults apply when a `[[mapping]]` omits the s
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `ip` | yes | Internal client IPv4 address |
+| `ip` | no | Internal client IPv4 address. If omitted, igdmap uses this machine's IPv4 address on the target interface |
 | `port` | one of `port` / `ports` | Single internal port |
 | `ports` | one of `port` / `ports` | Single port or inclusive range `START-END` (max 1024 ports) |
 | `protocol` | no | `TCP` or `UDP` (default `TCP`) |
@@ -99,18 +100,27 @@ Format: TOML. Optional top-level defaults apply when a `[[mapping]]` omits the s
 | `description` | no | Mapping description (default `igdmap`) |
 | `lease` | no | Lease in seconds; `0` means permanent (default) |
 
+When `ip` is omitted, the target interface is the one selected with `--interface` / `-i`. If that flag is omitted, igdmap uses the interface that answered SSDP discovery, or otherwise the default-route interface. If the address cannot be determined, apply and the background service fail with an error. An explicit `ip` is used as written and is not replaced.
+
+The background service looks up the local address again on every refresh. If the interface address changed, it replaces the mapping with the new local IP and removes the stale entry that pointed at the previous address.
+
 Example:
 
 ```toml
 # Optional defaults for every mapping
+# ip = "192.168.1.10"
 protocol = "TCP"
 lease = 0
 description = "igdmap"
 
 [[mapping]]
-ip = "192.168.1.10"
 port = 8080
 description = "web ui"
+
+[[mapping]]
+ip = "192.168.1.10"
+port = 8081
+description = "lan host"
 
 [[mapping]]
 ip = "192.168.1.20"
@@ -135,7 +145,7 @@ A copy of this example is in `igdmap.example.toml`.
 # Discover the gateway on the default-route interface(s)
 igdmap discover
 
-# Bind SSDP to a specific interface name or local IPv4 address
+# Bind SSDP and router HTTP to a specific interface name or local IPv4 address
 igdmap discover --interface eth0
 igdmap discover -i 192.168.1.42
 
@@ -167,7 +177,7 @@ Global flags:
 
 ```
 -c, --config PATH       Config file (default igdmap.toml)
--i, --interface NAME    Network interface name or IPv4 address for SSDP
+-i, --interface NAME    Network interface name or IPv4 address for SSDP and router HTTP
     --location URL      Skip SSDP and use this device description URL
     --timeout DURATION  SSDP wait time (default 3s)
 -n, --dry-run           Show apply/remove actions without changing the router
@@ -176,6 +186,10 @@ Global flags:
 ```
 
 When `--interface` is omitted, SSDP is sent on the default-route interface(s). If no default route can be determined, `igdmap` falls back to the interface used for outbound IPv4 traffic.
+
+HTTP requests to the router, including the device-description fetch and SOAP calls, originate from the IPv4 address of the target interface: `--interface` when set, otherwise the interface that answered SSDP discovery, otherwise the default-route interface. `--location` uses the same rule, so an explicit `--interface` still binds those requests. These LAN requests do not use `HTTP_PROXY` or `HTTPS_PROXY`. If the chosen local address cannot be bound, `igdmap` reports an error instead of sending the request from another interface.
+
+Mappings that omit `ip` use the IPv4 address of `--interface` when that flag is set. Otherwise they use the address of the interface that discovered the gateway, or the default-route interface when `--location` skips SSDP.
 
 ## Service commands
 
@@ -194,6 +208,7 @@ igdmap service run [--config PATH] [--interface NAME]
 
 - applies every mapping from the config file
 - re-applies mappings on a timer so finite leases are renewed and mappings survive a router reboot
+- re-resolves omitted mapping IPs on every refresh, and replaces a mapping when the interface IPv4 address changes
 - re-applies mappings when the selected interface or its IPv4 address changes
 - removes those mappings when the service is stopped
 

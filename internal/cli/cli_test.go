@@ -78,7 +78,7 @@ description = "web"
 		return code, stdout.String(), stderr.String()
 	}
 
-	code, out, errOut := run("discover", "--location", srv.Location())
+	code, out, errOut := run("discover", "--location", srv.Location(), "--interface", "127.0.0.1")
 	if code != ExitOK {
 		t.Fatalf("discover exit %d stderr=%s", code, errOut)
 	}
@@ -86,7 +86,7 @@ description = "web"
 		t.Fatalf("discover output %s", out)
 	}
 
-	code, out, errOut = run("external-ip", "--location", srv.Location())
+	code, out, errOut = run("external-ip", "--location", srv.Location(), "--interface", "127.0.0.1")
 	if code != ExitOK {
 		t.Fatalf("external-ip exit %d stderr=%s", code, errOut)
 	}
@@ -94,7 +94,7 @@ description = "web"
 		t.Fatalf("external-ip %q", out)
 	}
 
-	code, out, errOut = run("apply", "--config", cfg, "--location", srv.Location(), "--dry-run")
+	code, out, errOut = run("apply", "--config", cfg, "--location", srv.Location(), "--interface", "127.0.0.1", "--dry-run")
 	if code != ExitOK {
 		t.Fatalf("dry-run exit %d stderr=%s", code, errOut)
 	}
@@ -105,7 +105,7 @@ description = "web"
 		t.Fatal("dry-run must not change mappings")
 	}
 
-	code, out, errOut = run("apply", "--config", cfg, "--location", srv.Location())
+	code, out, errOut = run("apply", "--config", cfg, "--location", srv.Location(), "--interface", "127.0.0.1")
 	if code != ExitOK {
 		t.Fatalf("apply exit %d stderr=%s out=%s", code, errOut, out)
 	}
@@ -113,7 +113,7 @@ description = "web"
 		t.Fatalf("mappings %+v", srv.Mappings())
 	}
 
-	code, out, errOut = run("list", "--location", srv.Location())
+	code, out, errOut = run("list", "--location", srv.Location(), "--interface", "127.0.0.1")
 	if code != ExitOK {
 		t.Fatalf("list exit %d stderr=%s", code, errOut)
 	}
@@ -121,12 +121,32 @@ description = "web"
 		t.Fatalf("list output %s", out)
 	}
 
-	code, _, errOut = run("remove", "--config", cfg, "--location", srv.Location())
+	code, _, errOut = run("remove", "--config", cfg, "--location", srv.Location(), "--interface", "127.0.0.1")
 	if code != ExitOK {
 		t.Fatalf("remove exit %d stderr=%s", code, errOut)
 	}
 	if len(srv.Mappings()) != 0 {
 		t.Fatalf("mappings after remove %+v", srv.Mappings())
+	}
+}
+
+func TestCLIHTTPUsesInterfaceAddress(t *testing.T) {
+	srv := mockigd.Start()
+	defer srv.Close()
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"external-ip", "--location", srv.Location(), "--interface", "127.0.0.1"}, &stdout, &stderr)
+	if code != ExitOK {
+		t.Fatalf("exit %d stderr=%s", code, stderr.String())
+	}
+	sources := srv.Sources()
+	if len(sources) == 0 {
+		t.Fatal("mock IGD recorded no HTTP connections")
+	}
+	for _, src := range sources {
+		if src != "127.0.0.1" {
+			t.Fatalf("source %q, want 127.0.0.1", src)
+		}
 	}
 }
 
@@ -158,6 +178,101 @@ func TestCLIDiscoveryAndApply(t *testing.T) {
 	}
 	if len(srv.Mappings()) != 2 {
 		t.Fatalf("expected range expansion, got %+v", srv.Mappings())
+	}
+}
+
+func TestApplyOmittedIPUsesInterfaceAddress(t *testing.T) {
+	srv := mockigd.Start()
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "igdmap.toml")
+	if err := os.WriteFile(cfg, []byte("[[mapping]]\nport = 8080\nprotocol = \"TCP\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{
+		"apply", "--config", cfg, "--location", srv.Location(),
+		"--interface", "127.0.0.1", "--dry-run",
+	}, &stdout, &stderr)
+	if code != ExitOK {
+		t.Fatalf("dry-run exit %d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "127.0.0.1:8080") {
+		t.Fatalf("dry-run output %s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = Run([]string{
+		"apply", "--config", cfg, "--location", srv.Location(),
+		"--interface", "127.0.0.1",
+	}, &stdout, &stderr)
+	if code != ExitOK {
+		t.Fatalf("apply exit %d stderr=%s out=%s", code, stderr.String(), stdout.String())
+	}
+	if len(srv.Mappings()) != 1 || srv.Mappings()[0].InternalClient != "127.0.0.1" {
+		t.Fatalf("mappings %+v", srv.Mappings())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = Run([]string{
+		"remove", "--config", cfg, "--location", srv.Location(),
+		"--interface", "127.0.0.1",
+	}, &stdout, &stderr)
+	if code != ExitOK {
+		t.Fatalf("remove exit %d stderr=%s", code, stderr.String())
+	}
+	if len(srv.Mappings()) != 0 {
+		t.Fatalf("mappings after remove %+v", srv.Mappings())
+	}
+}
+
+func TestApplyOmittedIPFailsWhenInterfaceUnknown(t *testing.T) {
+	srv := mockigd.Start()
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "igdmap.toml")
+	if err := os.WriteFile(cfg, []byte("[[mapping]]\nport = 8080\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{
+		"apply", "--config", cfg, "--location", srv.Location(),
+		"--interface", "definitely-not-an-iface",
+	}, &stdout, &stderr)
+	if code != ExitError {
+		t.Fatalf("exit %d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "local IPv4") {
+		t.Fatalf("expected clear local IP error, got %s", stderr.String())
+	}
+}
+
+func TestApplyExplicitIPUnchanged(t *testing.T) {
+	srv := mockigd.Start()
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "igdmap.toml")
+	if err := os.WriteFile(cfg, []byte("[[mapping]]\nip = \"192.168.1.10\"\nport = 8080\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{
+		"apply", "--config", cfg, "--location", srv.Location(),
+		"--interface", "127.0.0.1",
+	}, &stdout, &stderr)
+	if code != ExitOK {
+		t.Fatalf("apply exit %d stderr=%s", code, stderr.String())
+	}
+	if len(srv.Mappings()) != 1 || srv.Mappings()[0].InternalClient != "192.168.1.10" {
+		t.Fatalf("explicit ip was not preserved: %+v", srv.Mappings())
 	}
 }
 

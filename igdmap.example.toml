@@ -1,15 +1,24 @@
 # igdmap configuration
 #
 # Optional file-level defaults apply when a mapping omits the field.
+# If ip is omitted here and on a mapping, igdmap uses this machine's IPv4
+# address on the target interface.
+# ip = "192.168.1.10"
 protocol = "TCP"
 lease = 0
 description = "igdmap"
 
-# Single TCP port. external_port defaults to the internal port.
+# Single TCP port. Omit ip to forward to this machine.
+# external_port defaults to the internal port.
 [[mapping]]
-ip = "192.168.1.10"
 port = 8080
 description = "web ui"
+
+# An explicit ip still forwards to another host on the LAN.
+[[mapping]]
+ip = "192.168.1.10"
+port = 8081
+description = "lan host"
 
 # UDP mapping with a different external port and a finite lease.
 [[mapping]]

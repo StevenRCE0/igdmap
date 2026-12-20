@@ -36,6 +36,7 @@ type Server struct {
 
 	mu       sync.Mutex
 	mappings []Mapping
+	sources  []string
 }
 
 // Start launches an HTTP IGD. Close the returned server when finished.
@@ -68,7 +69,27 @@ func (s *Server) Mappings() []Mapping {
 	return out
 }
 
+// Sources returns the remote IPv4 addresses of HTTP connections received so far.
+func (s *Server) Sources() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, len(s.sources))
+	copy(out, s.sources)
+	return out
+}
+
+func (s *Server) recordSource(r *http.Request) {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	s.mu.Lock()
+	s.sources = append(s.sources, host)
+	s.mu.Unlock()
+}
+
 func (s *Server) handleDesc(w http.ResponseWriter, r *http.Request) {
+	s.recordSource(r)
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -114,6 +135,7 @@ func (s *Server) handleDesc(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSOAP(w http.ResponseWriter, r *http.Request) {
+	s.recordSource(r)
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
