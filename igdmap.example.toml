@@ -1,0 +1,30 @@
+# igdmap configuration
+#
+# Optional file-level defaults apply when a mapping omits the field.
+protocol = "TCP"
+lease = 0
+description = "igdmap"
+
+# Single TCP port. external_port defaults to the internal port.
+[[mapping]]
+ip = "192.168.1.10"
+port = 8080
+description = "web ui"
+
+# UDP mapping with a different external port and a finite lease.
+[[mapping]]
+ip = "192.168.1.20"
+port = 27015
+protocol = "UDP"
+external_port = 27015
+description = "game"
+lease = 3600
+
+# Inclusive port range. Each port becomes its own mapping.
+# external_port, when set, is the start of the external range.
+[[mapping]]
+ip = "192.168.1.30"
+ports = "5000-5004"
+protocol = "TCP"
+external_port = 15000
+description = "media"

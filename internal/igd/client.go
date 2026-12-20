@@ -1,0 +1,254 @@
+package igd
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const maxListEntries = 4096
+
+// Client talks to one IGD control URL.
+type Client struct {
+	Gateway    *Gateway
+	HTTPClient *http.Client
+	UserAgent  string
+}
+
+// NewHTTPClient returns an HTTP client suitable for LAN IGD devices.
+// HTTPS locations on private addresses skip certificate verification because
+// consumer routers commonly present self-signed certificates.
+func NewHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   timeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout: timeout,
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true, // LAN IGD devices; see comment above
+		},
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			return nil
+		},
+	}
+}
+
+// FetchGateway downloads and parses the device description at location.
+func FetchGateway(ctx context.Context, location string, httpClient *http.Client) (*Gateway, error) {
+	if httpClient == nil {
+		httpClient = NewHTTPClient(10 * time.Second)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
+	if err != nil {
+		return nil, fmt.Errorf("fetch device description: %w", err)
+	}
+	req.Header.Set("User-Agent", "igdmap/1.0")
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: could not fetch device description at %s: %v", ErrUPnPDisabled, location, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read device description: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%w: device description at %s returned HTTP %d", ErrUPnPDisabled, location, resp.StatusCode)
+	}
+	gw, err := ParseDeviceDescription(location, body)
+	if err != nil {
+		return nil, err
+	}
+	return gw, nil
+}
+
+// NewClient binds a gateway to an HTTP client.
+func NewClient(gw *Gateway, httpClient *http.Client) *Client {
+	if httpClient == nil {
+		httpClient = NewHTTPClient(10 * time.Second)
+	}
+	return &Client{Gateway: gw, HTTPClient: httpClient, UserAgent: "igdmap/1.0"}
+}
+
+// ExternalIP returns the gateway WAN address.
+func (c *Client) ExternalIP(ctx context.Context) (string, error) {
+	body, err := c.soap(ctx, "GetExternalIPAddress", nil)
+	if err != nil {
+		return "", err
+	}
+	return ParseExternalIP(body)
+}
+
+// AddPortMapping creates or replaces a mapping. Permanent lease is retried if the
+// gateway rejects a non-zero duration. A conflict is treated as success when the
+// existing entry already points at the same internal client and port.
+func (c *Client) AddPortMapping(ctx context.Context, m PortMapping) error {
+	err := c.addOnce(ctx, m)
+	if err == nil {
+		return nil
+	}
+	if IsFaultCode(err, ErrCodeOnlyPermanentLeases) && m.Lease != 0 {
+		m.Lease = 0
+		err = c.addOnce(ctx, m)
+		if err == nil {
+			return nil
+		}
+	}
+	if IsFaultCode(err, ErrCodeConflictInMappingEntry) {
+		existing, getErr := c.GetSpecificPortMapping(ctx, m.ExternalPort, m.Protocol)
+		if getErr == nil && existing != nil &&
+			existing.InternalClient == m.InternalIP &&
+			existing.InternalPort == m.InternalPort {
+			return nil
+		}
+	}
+	return err
+}
+
+func (c *Client) addOnce(ctx context.Context, m PortMapping) error {
+	args := [][2]string{
+		{"NewRemoteHost", ""},
+		{"NewExternalPort", strconv.Itoa(m.ExternalPort)},
+		{"NewProtocol", m.Protocol},
+		{"NewInternalPort", strconv.Itoa(m.InternalPort)},
+		{"NewInternalClient", m.InternalIP},
+		{"NewEnabled", "1"},
+		{"NewPortMappingDescription", m.Description},
+		{"NewLeaseDuration", strconv.Itoa(m.Lease)},
+	}
+	_, err := c.soap(ctx, "AddPortMapping", args)
+	return err
+}
+
+// DeletePortMapping removes a mapping by external port and protocol.
+// A missing entry is treated as success so remove is idempotent.
+func (c *Client) DeletePortMapping(ctx context.Context, externalPort int, protocol string) error {
+	args := [][2]string{
+		{"NewRemoteHost", ""},
+		{"NewExternalPort", strconv.Itoa(externalPort)},
+		{"NewProtocol", protocol},
+	}
+	_, err := c.soap(ctx, "DeletePortMapping", args)
+	if IsFaultCode(err, ErrCodeNoSuchEntryInArray) {
+		return nil
+	}
+	return err
+}
+
+// GetSpecificPortMapping looks up one mapping.
+func (c *Client) GetSpecificPortMapping(ctx context.Context, externalPort int, protocol string) (*PortMappingEntry, error) {
+	args := [][2]string{
+		{"NewRemoteHost", ""},
+		{"NewExternalPort", strconv.Itoa(externalPort)},
+		{"NewProtocol", protocol},
+	}
+	body, err := c.soap(ctx, "GetSpecificPortMappingEntry", args)
+	if err != nil {
+		return nil, err
+	}
+	return ParsePortMappingEntry("GetSpecificPortMappingEntry", body)
+}
+
+// ListPortMappings walks GetGenericPortMappingEntry until the gateway reports the end.
+func (c *Client) ListPortMappings(ctx context.Context) ([]PortMappingEntry, error) {
+	var out []PortMappingEntry
+	for i := 0; i < maxListEntries; i++ {
+		args := [][2]string{{"NewPortMappingIndex", strconv.Itoa(i)}}
+		body, err := c.soap(ctx, "GetGenericPortMappingEntry", args)
+		if err != nil {
+			if IsFaultCode(err, ErrCodeSpecifiedArrayIndexInvalid) || IsFaultCode(err, ErrCodeNoSuchEntryInArray) {
+				return out, nil
+			}
+			// Some gateways return HTTP 500 with an empty body at the end of the table.
+			var fault *Fault
+			if errors.As(err, &fault) && fault.Code == 0 && i > 0 {
+				return out, nil
+			}
+			if i == 0 {
+				return nil, err
+			}
+			return out, nil
+		}
+		entry, err := ParsePortMappingEntry("GetGenericPortMappingEntry", body)
+		if err != nil {
+			if i == 0 {
+				return nil, err
+			}
+			return out, nil
+		}
+		if entry.ExternalPort == 0 && entry.InternalClient == "" {
+			return out, nil
+		}
+		out = append(out, *entry)
+	}
+	return out, fmt.Errorf("listing port mappings stopped after %d entries", maxListEntries)
+}
+
+// PortMapping is a mapping to add.
+type PortMapping struct {
+	InternalIP   string
+	InternalPort int
+	ExternalPort int
+	Protocol     string
+	Description  string
+	Lease        int
+}
+
+func (c *Client) soap(ctx context.Context, action string, args [][2]string) ([]byte, error) {
+	if c.Gateway == nil {
+		return nil, fmt.Errorf("no gateway configured")
+	}
+	payload := BuildSOAPRequest(c.Gateway.ServiceType, action, args)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Gateway.ControlURL, bytes.NewReader(payload))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", action, err)
+	}
+	req.Header.Set("Content-Type", `text/xml; charset="utf-8"`)
+	req.Header.Set("SOAPAction", SOAPActionHeader(c.Gateway.ServiceType, action))
+	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("Connection", "close")
+	if u, err := url.Parse(c.Gateway.ControlURL); err == nil {
+		req.Host = u.Host
+	}
+
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s request to %s failed: %v", ErrUPnPDisabled, action, c.Gateway.ControlURL, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("%s: read response: %w", action, err)
+	}
+	if fault := ParseSOAPFault(action, resp.StatusCode, body); fault != nil {
+		if fault.Code == ErrCodeActionNotAuthorized {
+			return nil, fmt.Errorf("%w: %s", ErrUPnPDisabled, fault.Error())
+		}
+		return nil, fault
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, &Fault{Action: action, HTTPStatus: resp.StatusCode, Description: strings.TrimSpace(string(body)), Body: string(body)}
+	}
+	return body, nil
+}

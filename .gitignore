@@ -1,0 +1,6 @@
+/dist/
+/bin/
+*.exe
+*.test
+/igdmap
+.DS_Store

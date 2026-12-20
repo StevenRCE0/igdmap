@@ -1,0 +1,113 @@
+package igd_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"igdmap/internal/igd"
+	"igdmap/internal/mockigd"
+)
+
+func TestClientAgainstMockIGD(t *testing.T) {
+	srv := mockigd.Start()
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	httpClient := igd.NewHTTPClient(5 * time.Second)
+	gw, err := igd.FetchGateway(ctx, srv.Location(), httpClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gw.FriendlyName != "Mock IGD" {
+		t.Fatalf("name %q", gw.FriendlyName)
+	}
+	client := igd.NewClient(gw, httpClient)
+
+	ip, err := client.ExternalIP(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ip != "203.0.113.10" {
+		t.Fatalf("external ip %q", ip)
+	}
+
+	err = client.AddPortMapping(ctx, igd.PortMapping{
+		InternalIP:   "192.168.1.10",
+		InternalPort: 8080,
+		ExternalPort: 8080,
+		Protocol:     "TCP",
+		Description:  "web",
+		Lease:        0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := client.ListPortMappings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].InternalClient != "192.168.1.10" || entries[0].ExternalPort != 8080 {
+		t.Fatalf("list %+v", entries)
+	}
+
+	specific, err := client.GetSpecificPortMapping(ctx, 8080, "TCP")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if specific.Description != "web" {
+		t.Fatalf("specific %+v", specific)
+	}
+
+	if err := client.DeletePortMapping(ctx, 8080, "TCP"); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.DeletePortMapping(ctx, 8080, "TCP"); err != nil {
+		t.Fatalf("idempotent delete: %v", err)
+	}
+	entries, err = client.ListPortMappings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected empty list, got %+v", entries)
+	}
+}
+
+func TestAddConflict(t *testing.T) {
+	srv := mockigd.Start()
+	defer srv.Close()
+	ctx := context.Background()
+	httpClient := igd.NewHTTPClient(5 * time.Second)
+	gw, err := igd.FetchGateway(ctx, srv.Location(), httpClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := igd.NewClient(gw, httpClient)
+
+	first := igd.PortMapping{InternalIP: "192.168.1.10", InternalPort: 80, ExternalPort: 80, Protocol: "TCP", Description: "a"}
+	if err := client.AddPortMapping(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	// Same mapping is treated as success.
+	if err := client.AddPortMapping(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	conflict := first
+	conflict.InternalIP = "192.168.1.11"
+	if err := client.AddPortMapping(ctx, conflict); err == nil {
+		t.Fatal("expected conflict")
+	}
+}
+
+func TestFetchGatewayMissing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, err := igd.FetchGateway(ctx, "http://127.0.0.1:1/rootDesc.xml", igd.NewHTTPClient(time.Second))
+	if err == nil {
+		t.Fatal("expected error")
+	}
+}
