@@ -16,6 +16,66 @@ type Interface struct {
 	Flags net.Flags
 }
 
+// LocalIPv4 returns the IPv4 address of the target interface selected by spec.
+// spec uses the same rules as Resolve: empty selects the default-route interface.
+// When several default-route interfaces exist, the address used for outbound
+// IPv4 traffic is preferred when it belongs to one of them.
+func LocalIPv4(spec string) (string, error) {
+	ifaces, err := Resolve(spec)
+	if err != nil {
+		return "", err
+	}
+	if len(ifaces) == 0 {
+		return "", fmt.Errorf("no usable IPv4 network interface found")
+	}
+	chosen := ifaces[0]
+	if strings.TrimSpace(spec) == "" && len(ifaces) > 1 {
+		if outbound, outErr := outboundIPv4(); outErr == nil {
+			for _, iface := range ifaces {
+				if iface.IP.Equal(outbound) {
+					chosen = iface
+					break
+				}
+			}
+		}
+	}
+	if chosen.IP == nil || chosen.IP.To4() == nil {
+		name := chosen.Name
+		if name == "" {
+			name = "the target interface"
+		}
+		return "", fmt.Errorf("network interface %q has no IPv4 address", name)
+	}
+	return chosen.IP.To4().String(), nil
+}
+
+// TargetIPv4 chooses the local IPv4 address used when a mapping omits ip.
+// An explicit interface spec wins. Otherwise discoveredIP is used when the
+// gateway was found over SSDP. Otherwise the default-route interface is used.
+func TargetIPv4(ifaceSpec, discoveredIP string) (string, error) {
+	ifaceSpec = strings.TrimSpace(ifaceSpec)
+	if ifaceSpec != "" {
+		ip, err := LocalIPv4(ifaceSpec)
+		if err != nil {
+			return "", fmt.Errorf("could not determine local IPv4 address on the target interface: %w", err)
+		}
+		return ip, nil
+	}
+	discoveredIP = strings.TrimSpace(discoveredIP)
+	if discoveredIP != "" {
+		parsed := net.ParseIP(discoveredIP)
+		if parsed == nil || parsed.To4() == nil {
+			return "", fmt.Errorf("could not determine local IPv4 address on the target interface: discovered address %q is not IPv4", discoveredIP)
+		}
+		return parsed.To4().String(), nil
+	}
+	ip, err := LocalIPv4("")
+	if err != nil {
+		return "", fmt.Errorf("could not determine local IPv4 address on the target interface: %w", err)
+	}
+	return ip, nil
+}
+
 // Resolve returns interfaces matching spec. An empty spec selects default-route
 // interfaces. spec may be an interface name or an IPv4 address.
 func Resolve(spec string) ([]Interface, error) {

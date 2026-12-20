@@ -126,6 +126,23 @@ func (c *Client) AddPortMapping(ctx context.Context, m PortMapping) error {
 	return err
 }
 
+// ReplacePortMapping adds a mapping, and if the gateway reports a conflict with a
+// different internal client, deletes the existing entry and adds the new one.
+// This is used when the internal IP was chosen automatically and may have changed.
+func (c *Client) ReplacePortMapping(ctx context.Context, m PortMapping) error {
+	err := c.AddPortMapping(ctx, m)
+	if err == nil {
+		return nil
+	}
+	if !IsFaultCode(err, ErrCodeConflictInMappingEntry) {
+		return err
+	}
+	if delErr := c.DeletePortMapping(ctx, m.ExternalPort, m.Protocol); delErr != nil {
+		return err
+	}
+	return c.AddPortMapping(ctx, m)
+}
+
 func (c *Client) addOnce(ctx context.Context, m PortMapping) error {
 	args := [][2]string{
 		{"NewRemoteHost", ""},

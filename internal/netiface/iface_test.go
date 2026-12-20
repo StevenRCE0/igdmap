@@ -52,6 +52,39 @@ Network Destination        Netmask          Gateway       Interface  Metric
 	}
 }
 
+func TestLocalIPv4Loopback(t *testing.T) {
+	ip, err := LocalIPv4("127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ip != "127.0.0.1" {
+		t.Fatalf("ip %q", ip)
+	}
+}
+
+func TestTargetIPv4PrefersInterfaceThenDiscovery(t *testing.T) {
+	ip, err := TargetIPv4("127.0.0.1", "192.168.1.10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ip != "127.0.0.1" {
+		t.Fatalf("explicit interface should win, got %q", ip)
+	}
+
+	ip, err = TargetIPv4("", "192.168.1.10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ip != "192.168.1.10" {
+		t.Fatalf("discovered ip %q", ip)
+	}
+
+	_, err = TargetIPv4("definitely-not-an-iface", "")
+	if err == nil {
+		t.Fatal("expected error for unknown interface")
+	}
+}
+
 func TestResolveLoopbackByAddress(t *testing.T) {
 	ifaces, err := Resolve("127.0.0.1")
 	if err != nil {

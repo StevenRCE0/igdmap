@@ -67,6 +67,88 @@ func TestKeeperApplyRenewAndRemove(t *testing.T) {
 	}
 }
 
+func TestKeeperOmittedIPUsesInterfaceAddress(t *testing.T) {
+	srv := mockigd.Start()
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "igdmap.toml")
+	if err := os.WriteFile(cfg, []byte("[[mapping]]\nport = 8080\nprotocol = \"TCP\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	keeper := &service.Keeper{
+		ConfigPath: cfg,
+		Interface:  "127.0.0.1",
+		Location:   srv.Location(),
+		Refresh:    10 * time.Second,
+	}
+	if err := keeper.ApplyOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(srv.Mappings()) != 1 || srv.Mappings()[0].InternalClient != "127.0.0.1" {
+		t.Fatalf("mappings %+v", srv.Mappings())
+	}
+}
+
+func TestKeeperReplacesMappingWhenLocalIPChanges(t *testing.T) {
+	srv := mockigd.Start()
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "igdmap.toml")
+	if err := os.WriteFile(cfg, []byte("[[mapping]]\nport = 8080\nprotocol = \"TCP\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	localIP := "192.168.1.10"
+	keeper := &service.Keeper{
+		ConfigPath: cfg,
+		Location:   srv.Location(),
+		Refresh:    10 * time.Second,
+		LookupLocalIP: func() (string, error) {
+			return localIP, nil
+		},
+	}
+	if err := keeper.ApplyOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(srv.Mappings()) != 1 || srv.Mappings()[0].InternalClient != "192.168.1.10" {
+		t.Fatalf("initial mappings %+v", srv.Mappings())
+	}
+
+	localIP = "192.168.1.20"
+	if err := keeper.ApplyOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(srv.Mappings()) != 1 || srv.Mappings()[0].InternalClient != "192.168.1.20" {
+		t.Fatalf("updated mappings %+v", srv.Mappings())
+	}
+}
+
+func TestKeeperOmittedIPFailsWhenLookupFails(t *testing.T) {
+	srv := mockigd.Start()
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "igdmap.toml")
+	if err := os.WriteFile(cfg, []byte("[[mapping]]\nport = 8080\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	keeper := &service.Keeper{
+		ConfigPath: cfg,
+		Location:   srv.Location(),
+		LookupLocalIP: func() (string, error) {
+			return "", os.ErrNotExist
+		},
+	}
+	err := keeper.ApplyOnce(context.Background())
+	if err == nil {
+		t.Fatal("expected lookup failure")
+	}
+}
+
 func TestRefreshForMappings(t *testing.T) {
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "igdmap.toml")

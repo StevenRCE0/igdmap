@@ -102,8 +102,8 @@ func TestParseRejectsInvalidConfigs(t *testing.T) {
 		want string
 	}{
 		{"empty", ``, "no [[mapping]]"},
-		{"missing ip", "[[mapping]]\nport = 80\n", "ip is required"},
 		{"bad ip", "[[mapping]]\nip = \"not-an-ip\"\nport = 80\n", "IPv4"},
+		{"bad file ip", "ip = \"not-an-ip\"\n[[mapping]]\nport = 80\n", "IPv4"},
 		{"ipv6", "[[mapping]]\nip = \"::1\"\nport = 80\n", "IPv4"},
 		{"missing port", "[[mapping]]\nip = \"192.168.1.1\"\n", "port or ports"},
 		{"both port fields", "[[mapping]]\nip = \"192.168.1.1\"\nport = 80\nports = \"81\"\n", "either port or ports"},
@@ -149,5 +149,88 @@ func TestLoadMissingFile(t *testing.T) {
 	_, err := Load(filepath.Join(t.TempDir(), "missing.toml"))
 	if err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+func TestParseOmittedIPUsesAutoLocalAddress(t *testing.T) {
+	mappings, err := Parse([]byte(`
+[[mapping]]
+port = 8080
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mappings) != 1 || !mappings[0].AutoIP || mappings[0].InternalIP != "" {
+		t.Fatalf("got %+v", mappings)
+	}
+	if !NeedsLocalIP(mappings) {
+		t.Fatal("expected omitted ip to need a local address")
+	}
+	filled, err := ApplyLocalIP(mappings, "192.168.1.44")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filled[0].InternalIP != "192.168.1.44" || !filled[0].AutoIP {
+		t.Fatalf("filled %+v", filled[0])
+	}
+}
+
+func TestParseFileDefaultIPAndOverride(t *testing.T) {
+	mappings, err := Parse([]byte(`
+ip = "10.0.0.8"
+
+[[mapping]]
+port = 80
+
+[[mapping]]
+ip = "10.0.0.9"
+port = 81
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mappings[0].InternalIP != "10.0.0.8" || mappings[0].AutoIP {
+		t.Fatalf("file default: %+v", mappings[0])
+	}
+	if mappings[1].InternalIP != "10.0.0.9" || mappings[1].AutoIP {
+		t.Fatalf("override: %+v", mappings[1])
+	}
+	if NeedsLocalIP(mappings) {
+		t.Fatal("file-level ip should not require local lookup")
+	}
+}
+
+func TestApplyLocalIPLeavesExplicitAddresses(t *testing.T) {
+	mappings, err := Parse([]byte(`
+[[mapping]]
+ip = "192.168.1.10"
+port = 8080
+
+[[mapping]]
+port = 9090
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	filled, err := ApplyLocalIP(mappings, "10.1.2.3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filled[0].InternalIP != "192.168.1.10" {
+		t.Fatalf("explicit ip changed: %+v", filled[0])
+	}
+	if filled[1].InternalIP != "10.1.2.3" {
+		t.Fatalf("auto ip: %+v", filled[1])
+	}
+}
+
+func TestApplyLocalIPRejectsMissingAddress(t *testing.T) {
+	mappings, err := Parse([]byte("[[mapping]]\nport = 80\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ApplyLocalIP(mappings, "")
+	if err == nil || !strings.Contains(err.Error(), "local IPv4") {
+		t.Fatalf("error %v", err)
 	}
 }

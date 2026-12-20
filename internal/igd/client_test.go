@@ -103,6 +103,35 @@ func TestAddConflict(t *testing.T) {
 	}
 }
 
+func TestReplacePortMappingUpdatesInternalClient(t *testing.T) {
+	srv := mockigd.Start()
+	defer srv.Close()
+	ctx := context.Background()
+	httpClient := igd.NewHTTPClient(5 * time.Second)
+	gw, err := igd.FetchGateway(ctx, srv.Location(), httpClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := igd.NewClient(gw, httpClient)
+
+	first := igd.PortMapping{InternalIP: "192.168.1.10", InternalPort: 80, ExternalPort: 80, Protocol: "TCP", Description: "a"}
+	if err := client.AddPortMapping(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	updated := first
+	updated.InternalIP = "192.168.1.11"
+	if err := client.ReplacePortMapping(ctx, updated); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := client.ListPortMappings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].InternalClient != "192.168.1.11" {
+		t.Fatalf("replaced mapping %+v", entries)
+	}
+}
+
 func TestFetchGatewayMissing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()

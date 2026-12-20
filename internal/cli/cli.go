@@ -119,6 +119,11 @@ func (a *app) apply() int {
 	if code != ExitOK {
 		return code
 	}
+	mappings, err = a.resolveMappingIPs(mappings, client)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: %v\n", err)
+		return ExitError
+	}
 	ctx, cancel := a.httpContext()
 	defer cancel()
 
@@ -129,14 +134,20 @@ func (a *app) apply() int {
 			fmt.Fprintf(a.stdout, "dry-run: would add %s\n", line)
 			continue
 		}
-		err := client.AddPortMapping(ctx, igd.PortMapping{
+		req := igd.PortMapping{
 			InternalIP:   m.InternalIP,
 			InternalPort: m.InternalPort,
 			ExternalPort: m.ExternalPort,
 			Protocol:     m.Protocol,
 			Description:  m.Description,
 			Lease:        m.Lease,
-		})
+		}
+		var err error
+		if m.AutoIP {
+			err = client.ReplacePortMapping(ctx, req)
+		} else {
+			err = client.AddPortMapping(ctx, req)
+		}
 		if err != nil {
 			failed++
 			fmt.Fprintf(a.stderr, "error: add %s: %v\n", line, err)
@@ -270,6 +281,24 @@ func (a *app) loadMappings() ([]config.Mapping, error) {
 		path = defaultConfigPath
 	}
 	return config.Load(path)
+}
+
+func (a *app) resolveMappingIPs(mappings []config.Mapping, client *igd.Client) ([]config.Mapping, error) {
+	if !config.NeedsLocalIP(mappings) {
+		return mappings, nil
+	}
+	discovered := ""
+	if client != nil && client.Gateway != nil {
+		discovered = client.Gateway.LocalIP
+	}
+	localIP, err := netiface.TargetIPv4(a.opts.iface, discovered)
+	if err != nil {
+		return nil, err
+	}
+	if a.opts.verbose {
+		fmt.Fprintf(a.stderr, "using local IP %s for mappings that omit ip\n", localIP)
+	}
+	return config.ApplyLocalIP(mappings, localIP)
 }
 
 func (a *app) connect() (*igd.Client, int) {
@@ -552,5 +581,6 @@ Flags:
   -h, --help              Show this help
 
 When --interface is omitted, SSDP uses the default-route interface(s).
+Mappings that omit ip use this machine's IPv4 address on that target interface.
 `)
 }

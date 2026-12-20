@@ -24,6 +24,8 @@ type Keeper struct {
 	Refresh    time.Duration
 	Timeout    time.Duration
 	Log        io.Writer
+	// LookupLocalIP, when set, overrides interface address lookup.
+	LookupLocalIP func() (string, error)
 }
 
 // Run applies mappings until ctx is cancelled, then removes them.
@@ -92,26 +94,67 @@ func (k *Keeper) apply(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	mappings, err = k.resolveMappingIPs(mappings, client)
+	if err != nil {
+		return err
+	}
 	var firstErr error
 	for _, m := range mappings {
-		err := client.AddPortMapping(ctx, igd.PortMapping{
+		req := igd.PortMapping{
 			InternalIP:   m.InternalIP,
 			InternalPort: m.InternalPort,
 			ExternalPort: m.ExternalPort,
 			Protocol:     m.Protocol,
 			Description:  m.Description,
 			Lease:        m.Lease,
-		})
-		if err != nil {
-			k.logf("add %s %s:%d failed: %v", m.Protocol, m.InternalIP, m.InternalPort, err)
+		}
+		var addErr error
+		if m.AutoIP {
+			addErr = client.ReplacePortMapping(ctx, req)
+		} else {
+			addErr = client.AddPortMapping(ctx, req)
+		}
+		if addErr != nil {
+			k.logf("add %s %s:%d failed: %v", m.Protocol, m.InternalIP, m.InternalPort, addErr)
 			if firstErr == nil {
-				firstErr = err
+				firstErr = addErr
 			}
 			continue
 		}
 		k.logf("applied %s %s:%d -> external %d lease=%d", m.Protocol, m.InternalIP, m.InternalPort, m.ExternalPort, m.Lease)
 	}
 	return firstErr
+}
+
+func (k *Keeper) resolveMappingIPs(mappings []config.Mapping, client *igd.Client) ([]config.Mapping, error) {
+	if !config.NeedsLocalIP(mappings) {
+		return mappings, nil
+	}
+	localIP, err := k.localIPv4(client)
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := config.ApplyLocalIP(mappings, localIP)
+	if err != nil {
+		return nil, err
+	}
+	k.logf("using local IP %s for mappings that omit ip", localIP)
+	return resolved, nil
+}
+
+func (k *Keeper) localIPv4(client *igd.Client) (string, error) {
+	if k.LookupLocalIP != nil {
+		ip, err := k.LookupLocalIP()
+		if err != nil {
+			return "", fmt.Errorf("could not determine local IPv4 address on the target interface: %w", err)
+		}
+		return ip, nil
+	}
+	discovered := ""
+	if client != nil && client.Gateway != nil {
+		discovered = client.Gateway.LocalIP
+	}
+	return netiface.TargetIPv4(k.Interface, discovered)
 }
 
 func (k *Keeper) remove(ctx context.Context) error {
